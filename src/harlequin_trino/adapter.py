@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from typing import Any
 
 import google.auth
@@ -13,11 +14,11 @@ from harlequin.autocomplete.completion import HarlequinCompletion
 from harlequin.catalog import Catalog, CatalogItem
 from harlequin.exception import HarlequinConnectionError, HarlequinQueryError
 from textual_fastdatatable.backend import AutoBackendType
+from trino.auth import BasicAuthentication, JWTAuthentication
+from trino.dbapi import connect
 
 from harlequin_trino.cli_options import TRINO_OPTIONS
 from harlequin_trino.completions import load_completions
-from trino.auth import BasicAuthentication, JWTAuthentication
-from trino.dbapi import connect
 
 
 class HarlequinTrinoCursor(HarlequinCursor):
@@ -138,10 +139,12 @@ class HarlequinTrinoConnection(HarlequinConnection):
 
             schema_items: list[CatalogItem] = []
             for (schema,) in schemas:
-                relations = self._get_relations(catalog, schema)
+                # Fetch all relations and their columns in a single query
+                # This replaces separate _get_relations() and _get_columns() calls
+                relations_with_cols = self._get_relations_with_columns(catalog, schema)
+
                 rel_items: list[CatalogItem] = []
-                for rel, rel_type in relations:
-                    cols = self._get_columns(catalog, schema, rel)
+                for (rel, rel_type), cols in relations_with_cols.items():
                     col_items = [
                         CatalogItem(
                             qualified_identifier=f'"{catalog}"."{schema}"."{rel}"."{col}"',
@@ -196,40 +199,47 @@ class HarlequinTrinoConnection(HarlequinConnection):
         cur.close()
         return [result for result in results if result[0] != "information_schema"]
 
-    def _get_relations(self, catalog: str, schema: str) -> list[tuple[str, str]]:
-        cur = self.conn.cursor()
-        query = f"""
-            SELECT
-                table_name,
-                case
-                    when table_type like '%TABLE' then 't'
-                    else 'v'
-                end as table_type
-            FROM "{catalog}".information_schema.tables
-            WHERE table_schema = '{schema}'
+    def _get_relations_with_columns(
+        self, catalog: str, schema: str
+    ) -> dict[tuple[str, str], list[tuple[str, str]]]:
         """
-        cur.execute(query)
-        results: list[tuple[str, str]] = cur.fetchall()
-        cur.close()
-        return results
+        Fetch all relations and their columns in a single query.
 
-    def _get_columns(
-        self, catalog: str, schema: str, rel: str
-    ) -> list[tuple[str, str]]:
+        Returns a dict mapping (table_name, table_type) to a list of
+        (column_name, data_type) tuples.
+
+        This consolidates what was previously separate queries for relations
+        and columns into a single query against information_schema.columns
+        joined with information_schema.tables, significantly reducing the
+        number of database round-trips.
+        """
         cur = self.conn.cursor()
         query = f"""
             SELECT
-                column_name,
-                data_type
-            FROM "{catalog}".information_schema.columns
-            WHERE
-                table_schema = '{schema}'
-                and table_name = '{rel}'
+                c.table_name,
+                CASE
+                    WHEN t.table_type LIKE '%TABLE' THEN 't'
+                    ELSE 'v'
+                END AS table_type,
+                c.column_name,
+                c.data_type
+            FROM "{catalog}".information_schema.columns c
+            JOIN "{catalog}".information_schema.tables t
+                ON c.table_schema = t.table_schema
+                AND c.table_name = t.table_name
+            WHERE c.table_schema = '{schema}'
+            ORDER BY c.table_name, c.ordinal_position
         """
         cur.execute(query)
-        results: list[tuple[str, str]] = cur.fetchall()
+        results: list[tuple[str, str, str, str]] = cur.fetchall()
         cur.close()
-        return results
+
+        # Group columns by (table_name, table_type)
+        relations: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
+        for table_name, table_type, column_name, data_type in results:
+            relations[(table_name, table_type)].append((column_name, data_type))
+
+        return dict(relations)
 
     @staticmethod
     def _get_short_col_type(type_name: str) -> str:
