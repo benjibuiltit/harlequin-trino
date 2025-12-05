@@ -228,6 +228,7 @@ class HarlequinTrinoConnection(HarlequinConnection):
                 ON c.table_schema = t.table_schema
                 AND c.table_name = t.table_name
             WHERE c.table_schema = '{schema}'
+              AND t.table_schema = '{schema}'
             ORDER BY c.table_name, c.ordinal_position
         """
         cur.execute(query)
