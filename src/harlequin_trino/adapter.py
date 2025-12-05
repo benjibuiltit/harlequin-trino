@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import defaultdict
 from typing import Any
 
 import google.auth
@@ -14,11 +13,11 @@ from harlequin.autocomplete.completion import HarlequinCompletion
 from harlequin.catalog import Catalog, CatalogItem
 from harlequin.exception import HarlequinConnectionError, HarlequinQueryError
 from textual_fastdatatable.backend import AutoBackendType
-from trino.auth import BasicAuthentication, JWTAuthentication
-from trino.dbapi import connect
 
 from harlequin_trino.cli_options import TRINO_OPTIONS
 from harlequin_trino.completions import load_completions
+from trino.auth import BasicAuthentication, JWTAuthentication
+from trino.dbapi import connect
 
 
 class HarlequinTrinoCursor(HarlequinCursor):
@@ -203,44 +202,72 @@ class HarlequinTrinoConnection(HarlequinConnection):
         self, catalog: str, schema: str
     ) -> dict[tuple[str, str], list[tuple[str, str]]]:
         """
-        Fetch all relations and their columns in a single query.
+        Fetch all relations and their columns with minimal queries.
 
         Returns a dict mapping (table_name, table_type) to a list of
         (column_name, data_type) tuples.
 
-        This consolidates what was previously separate queries for relations
-        and columns into a single query against information_schema.columns
-        joined with information_schema.tables, significantly reducing the
-        number of database round-trips.
+        This fetches tables first, then batches column queries to reduce
+        the number of database round-trips while avoiding broad catalog
+        enumeration that can fail on some Trino catalogs.
         """
+        # First, get all tables and their types (this query works reliably)
         cur = self.conn.cursor()
-        query = f"""
+        tables_query = f"""
             SELECT
-                c.table_name,
+                table_name,
                 CASE
-                    WHEN t.table_type LIKE '%TABLE' THEN 't'
+                    WHEN table_type LIKE '%TABLE' THEN 't'
                     ELSE 'v'
-                END AS table_type,
-                c.column_name,
-                c.data_type
-            FROM "{catalog}".information_schema.columns c
-            JOIN "{catalog}".information_schema.tables t
-                ON c.table_schema = t.table_schema
-                AND c.table_name = t.table_name
-            WHERE c.table_schema = '{schema}'
-              AND t.table_schema = '{schema}'
-            ORDER BY c.table_name, c.ordinal_position
+                END AS table_type
+            FROM "{catalog}".information_schema.tables
+            WHERE table_schema = '{schema}'
         """
-        cur.execute(query)
-        results: list[tuple[str, str, str, str]] = cur.fetchall()
+        cur.execute(tables_query)
+        tables: list[tuple[str, str]] = cur.fetchall()
         cur.close()
 
-        # Group columns by (table_name, table_type)
-        relations: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
-        for table_name, table_type, column_name, data_type in results:
-            relations[(table_name, table_type)].append((column_name, data_type))
+        if not tables:
+            return {}
 
-        return dict(relations)
+        # Build result dict with empty column lists
+        relations: dict[tuple[str, str], list[tuple[str, str]]] = {
+            (table_name, table_type): [] for table_name, table_type in tables
+        }
+
+        # Query columns in batches to avoid broad catalog enumeration
+        # while still reducing the number of queries
+        table_names = [t[0] for t in tables]
+        batch_size = 50
+
+        for i in range(0, len(table_names), batch_size):
+            batch = table_names[i : i + batch_size]
+            # Escape single quotes in table names for SQL safety
+            escaped_names = [name.replace("'", "''") for name in batch]
+            in_clause = ", ".join(f"'{name}'" for name in escaped_names)
+
+            cur = self.conn.cursor()
+            cols_query = f"""
+                SELECT
+                    table_name,
+                    column_name,
+                    data_type
+                FROM "{catalog}".information_schema.columns
+                WHERE table_schema = '{schema}'
+                  AND table_name IN ({in_clause})
+                ORDER BY table_name, ordinal_position
+            """
+            cur.execute(cols_query)
+            col_results: list[tuple[str, str, str]] = cur.fetchall()
+            cur.close()
+
+            # Match columns to their tables (need to find the right table_type)
+            table_type_map = {name: ttype for name, ttype in tables}
+            for table_name, column_name, data_type in col_results:
+                table_type = table_type_map.get(table_name, "t")
+                relations[(table_name, table_type)].append((column_name, data_type))
+
+        return relations
 
     @staticmethod
     def _get_short_col_type(type_name: str) -> str:
